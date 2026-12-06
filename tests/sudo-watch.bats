@@ -34,7 +34,99 @@ SH
 	FAKE_NOW=1000
 	now() { echo "$FAKE_NOW"; }
 
+	# A scratch /proc: pid 4242 (the one the pgrep stubs report) was launched
+	# by this user, so poll_once treats it as ours.
+	PROC_DIR="$BATS_TEST_TMPDIR/proc"
+	MY_UID=1000
+	fake_proc 4242 1000
+
 	load_config
+}
+
+# fake_proc <pid> <parent-real-uid> [euid]: one process in the scratch /proc,
+# running as root (as a waiting sudo does) unless euid is given, launched by a
+# process whose real uid is as given (and effective uid root: a setuid launcher).
+fake_proc() {
+	local pid="$1" puid="$2" euid="${3:-0}" ppid="$(( $1 + 10000 ))"
+	mkdir -p "$PROC_DIR/$pid" "$PROC_DIR/$ppid"
+	# comm with spaces and a ")" in it, as a process can set for itself.
+	echo "$pid (su) do) S $ppid $pid $pid 0 -1 4194560" >"$PROC_DIR/$pid/stat"
+	printf 'Name:\tx\nUid:\t0\t%s\t0\t0\n' "$euid" >"$PROC_DIR/$pid/status"
+	printf 'Name:\tx\nUid:\t%s\t0\t0\t0\n' "$puid" >"$PROC_DIR/$ppid/status"
+}
+
+# --- is_mine ----------------------------------------------------------------
+
+@test "is_mine: true for a prompt this user launched, even running as root" {
+	fake_proc 500 1000
+	is_mine 500
+}
+
+@test "is_mine: false for a prompt another account launched" {
+	fake_proc 500 1001
+	run is_mine 500
+	[ "$status" -ne 0 ]
+	# root's own sudo, or one orphaned to init
+	fake_proc 501 0
+	run is_mine 501
+	[ "$status" -ne 0 ]
+}
+
+@test "is_mine: false for a process running as some other account, whoever launched it" {
+	fake_proc 500 1000 1001
+	run is_mine 500
+	[ "$status" -ne 0 ]
+	fake_proc 501 1000 1000
+	is_mine 501
+}
+
+@test "is_mine: false when the process or its parent can't be read" {
+	run is_mine 999
+	[ "$status" -ne 0 ]
+	mkdir -p "$PROC_DIR/600"
+	printf 'Uid:\t0\t0\t0\t0\n' >"$PROC_DIR/600/status"
+	run is_mine 600
+	[ "$status" -ne 0 ]
+	echo "garbage" >"$PROC_DIR/600/stat"
+	run is_mine 600
+	[ "$status" -ne 0 ]
+	# a parent that is gone
+	echo "600 (sudo) S 601 600" >"$PROC_DIR/600/stat"
+	run is_mine 600
+	[ "$status" -ne 0 ]
+}
+
+@test "poll_once: another user's waiting sudo is never tracked or shown" {
+	stub pgrep <<'SH'
+#!/usr/bin/env bash
+[[ "$1" == "-x" ]] && { echo 4242; echo 5555; exit 0; }
+[[ "$1" == "-P" ]] && exit 1
+SH
+	fake_proc 5555 1001
+	local notify_log="$BATS_TEST_TMPDIR/notify.log" ps_log="$BATS_TEST_TMPDIR/ps.log"
+	stub notify-send <<SH
+#!/usr/bin/env bash
+echo "\$*" >> "$notify_log"
+SH
+	stub ps <<SH
+#!/usr/bin/env bash
+echo "\$*" >> "$ps_log"
+[[ "\$*" == *5555* ]] && echo "sudo other-users-command" || echo "sudo apt upgrade"
+SH
+
+	poll_once
+	FAKE_NOW=1021
+	poll_once
+
+	[ -n "${first_seen[4242]:-}" ]
+	[ -z "${first_seen[5555]:-}" ]
+	[ "$(wc -l <"$notify_log")" -eq 1 ]
+	[[ "$(cat "$notify_log")" == *"pid 4242"* ]]
+	# Its command line is never even read.
+	run grep -q 5555 "$ps_log"
+	[ "$status" -ne 0 ]
+	run grep -q other-users "$notify_log"
+	[ "$status" -ne 0 ]
 }
 
 # --- is_pending ---------------------------------------------------------

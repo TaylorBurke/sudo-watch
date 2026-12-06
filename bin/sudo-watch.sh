@@ -63,6 +63,38 @@ load_config() {
 	VOLUME_MAX="$(cfg_num SUDO_WATCH_VOLUME_MAX 150)"
 }
 
+# Only this user's prompts are watched. pgrep lists every sudo/pkexec on the
+# machine, and their command lines are readable by anyone, so without this
+# check another account's command would land in this desktop's notifications.
+#
+# "Whose prompt" can't be read from the process's own uid: sudo and pkexec are
+# setuid root and may already run as root while they wait. So ask who ran the
+# process that launched it: a prompt is ours when its parent's real uid is
+# ours. Nobody else can make such a parent, and it holds however we logged in.
+# A process this can't place (unreadable, or orphaned) is not watched.
+PROC_DIR=/proc
+MY_UID="$(id -u)"
+
+# uid_of <pid> <field>: 2 = real, 3 = effective uid, from /proc/<pid>/status.
+uid_of() {
+	awk -v f="$2" '$1 == "Uid:" { print $f; found = 1; exit } END { exit !found }' "$PROC_DIR/$1/status" 2>/dev/null
+}
+
+is_mine() {
+	local pid="$1" stat ppid uid
+	# A real prompt runs as root (setuid) or as us. Anything else is another
+	# account's process that merely has the name.
+	uid="$(uid_of "$pid" 3)" || return 1
+	[[ "$uid" == 0 || "$uid" == "$MY_UID" ]] || return 1
+	stat="$(cat "$PROC_DIR/$pid/stat" 2>/dev/null)" || return 1
+	# "pid (comm) state ppid ...": comm may itself contain ") ", so cut at the last one.
+	read -r _ ppid _ <<<"${stat##*) }"
+	[[ "${ppid:-}" =~ ^[0-9]+$ ]] || return 1
+	# Real uid: a setuid launcher still belongs to whoever ran it.
+	uid="$(uid_of "$ppid" 2)" || return 1
+	[[ "$uid" == "$MY_UID" ]]
+}
+
 is_pending() {
 	# A sudo/pkexec process is "pending a password" if it has no
 	# child process yet — once auth succeeds it execs the target command.
@@ -116,6 +148,7 @@ poll_once() {
 
 	declare -A seen_this_round
 	for pid in $current_pids; do
+		is_mine "$pid" || continue
 		seen_this_round["$pid"]=1
 		is_pending "$pid" || continue
 
