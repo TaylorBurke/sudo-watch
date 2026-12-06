@@ -17,12 +17,11 @@ it's resolved. This avoids false positives for cached-credential or
 `NOPASSWD` sudo calls, since those spawn a child almost immediately.
 
 Only your own prompts are watched. `sudo` and `pkexec` run as root while they
-wait, so the watcher goes by who logged in (the kernel's login uid) and, where
-none is recorded or you reached your session through another account's login
-(`su - you`), by who ran the process that launched the prompt. A prompt it can't place is not watched: for example
-one left running after its shell exited, on a system that records no login uid. Another
-account's `sudo` on a shared machine is ignored, and its command line is never
-read.
+wait, so the watcher goes by who ran the process that launched the prompt
+(your shell, your app). Another account's `sudo` on a shared machine is
+ignored, and its command line is never read. A prompt it can't place is not
+watched either, such as one left running after the shell that started it
+exited.
 
 The notification names the waiting command, with secret-shaped values
 (`-pSECRET`, `--password=…`, `TOKEN=…`) masked and the text capped at 60
@@ -203,7 +202,11 @@ bats tests/                 # run the suite
 This is Linux-only as written — it leans on `/proc`-backed `pgrep`/`ps`,
 freedesktop `notify-send`, PulseAudio/PipeWire's `paplay`, and a
 `systemd --user` service. The core polling loop (`bin/sudo-watch.sh`)
-translates fine; only three pieces need swapping:
+translates fine; only four pieces need swapping:
+
+- **Whose prompt** — `is_mine()` reads `/proc/<pid>/status` and `stat`. Use
+  `ps -o ppid= -p <pid>` and `ps -o ruid= -p <ppid>` instead; without it
+  nothing is watched.
 
 - **Notifications** — replace the `notify-send` call in `send_alert()` with
   `osascript -e 'display notification "…" with title "…"'`, or use

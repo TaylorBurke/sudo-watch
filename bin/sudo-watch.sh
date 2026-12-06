@@ -68,21 +68,12 @@ load_config() {
 # check another account's command would land in this desktop's notifications.
 #
 # "Whose prompt" can't be read from the process's own uid: sudo and pkexec are
-# setuid root and may already run as root while they wait. So ask who logged
-# in (the kernel's login uid, set once at login and inherited, which a setuid
-# program doesn't change), and where the kernel doesn't record one, who owns
-# the process that launched it. A process this can't place is not watched.
+# setuid root and may already run as root while they wait. So ask who ran the
+# process that launched it: a prompt is ours when its parent's real uid is
+# ours. Nobody else can make such a parent, and it holds however we logged in.
+# A process this can't place (unreadable, or orphaned) is not watched.
 PROC_DIR=/proc
 MY_UID="$(id -u)"
-
-# A login uid that is recorded: prints it, or fails. 4294967295 ((uid_t)-1)
-# means none was.
-login_uid() {
-	local luid
-	luid="$(cat "$PROC_DIR/$1/loginuid" 2>/dev/null)" || return 1
-	[[ "$luid" =~ ^[0-9]+$ && "$luid" != 4294967295 ]] || return 1
-	printf '%s' "$luid"
-}
 
 # uid_of <pid> <field>: 2 = real, 3 = effective uid, from /proc/<pid>/status.
 uid_of() {
@@ -90,20 +81,11 @@ uid_of() {
 }
 
 is_mine() {
-	local pid="$1" luid mine stat ppid uid
+	local pid="$1" stat ppid uid
 	# A real prompt runs as root (setuid) or as us. Anything else is another
 	# account's process that merely has the name.
 	uid="$(uid_of "$pid" 3)" || return 1
 	[[ "$uid" == 0 || "$uid" == "$MY_UID" ]] || return 1
-	if luid="$(login_uid "$pid")"; then
-		[[ "$luid" == "$MY_UID" ]] && return 0
-		# Not our uid's login. It can still be ours: after `su - you` from
-		# another account's login, everything we run carries that account's
-		# login uid, as the watcher itself does. But so does everything that
-		# account runs, so the launcher must be ours too (checked below).
-		mine="$(login_uid self)" || return 1
-		[[ "$luid" == "$mine" ]] || return 1
-	fi
 	stat="$(cat "$PROC_DIR/$pid/stat" 2>/dev/null)" || return 1
 	# "pid (comm) state ppid ...": comm may itself contain ") ", so cut at the last one.
 	read -r _ ppid _ <<<"${stat##*) }"
