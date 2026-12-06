@@ -63,6 +63,56 @@ load_config() {
 	VOLUME_MAX="$(cfg_num SUDO_WATCH_VOLUME_MAX 150)"
 }
 
+# Only this user's prompts are watched. pgrep lists every sudo/pkexec on the
+# machine, and their command lines are readable by anyone, so without this
+# check another account's command would land in this desktop's notifications.
+#
+# "Whose prompt" can't be read from the process's own uid: sudo and pkexec are
+# setuid root and may already run as root while they wait. So ask who logged
+# in (the kernel's login uid, set once at login and inherited, which a setuid
+# program doesn't change), and where the kernel doesn't record one, who owns
+# the process that launched it. A process this can't place is not watched.
+PROC_DIR=/proc
+MY_UID="$(id -u)"
+
+# A login uid that is recorded: prints it, or fails. 4294967295 ((uid_t)-1)
+# means none was.
+login_uid() {
+	local luid
+	luid="$(cat "$PROC_DIR/$1/loginuid" 2>/dev/null)" || return 1
+	[[ "$luid" =~ ^[0-9]+$ && "$luid" != 4294967295 ]] || return 1
+	printf '%s' "$luid"
+}
+
+# uid_of <pid> <field>: 2 = real, 3 = effective uid, from /proc/<pid>/status.
+uid_of() {
+	awk -v f="$2" '$1 == "Uid:" { print $f; found = 1; exit } END { exit !found }' "$PROC_DIR/$1/status" 2>/dev/null
+}
+
+is_mine() {
+	local pid="$1" luid mine stat ppid uid
+	# A real prompt runs as root (setuid) or as us. Anything else is another
+	# account's process that merely has the name.
+	uid="$(uid_of "$pid" 3)" || return 1
+	[[ "$uid" == 0 || "$uid" == "$MY_UID" ]] || return 1
+	if luid="$(login_uid "$pid")"; then
+		[[ "$luid" == "$MY_UID" ]] && return 0
+		# Not our uid's login. It can still be ours: after `su - you` from
+		# another account's login, everything we run carries that account's
+		# login uid, as the watcher itself does. But so does everything that
+		# account runs, so the launcher must be ours too (checked below).
+		mine="$(login_uid self)" || return 1
+		[[ "$luid" == "$mine" ]] || return 1
+	fi
+	stat="$(cat "$PROC_DIR/$pid/stat" 2>/dev/null)" || return 1
+	# "pid (comm) state ppid ...": comm may itself contain ") ", so cut at the last one.
+	read -r _ ppid _ <<<"${stat##*) }"
+	[[ "${ppid:-}" =~ ^[0-9]+$ ]] || return 1
+	# Real uid: a setuid launcher still belongs to whoever ran it.
+	uid="$(uid_of "$ppid" 2)" || return 1
+	[[ "$uid" == "$MY_UID" ]]
+}
+
 is_pending() {
 	# A sudo/pkexec process is "pending a password" if it has no
 	# child process yet — once auth succeeds it execs the target command.
@@ -116,6 +166,7 @@ poll_once() {
 
 	declare -A seen_this_round
 	for pid in $current_pids; do
+		is_mine "$pid" || continue
 		seen_this_round["$pid"]=1
 		is_pending "$pid" || continue
 

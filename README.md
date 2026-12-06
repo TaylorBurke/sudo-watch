@@ -16,6 +16,14 @@ your password, sudo execs the target command, so a child appearing means
 it's resolved. This avoids false positives for cached-credential or
 `NOPASSWD` sudo calls, since those spawn a child almost immediately.
 
+Only your own prompts are watched. `sudo` and `pkexec` run as root while they
+wait, so the watcher goes by who logged in (the kernel's login uid) and, where
+none is recorded or you reached your session through another account's login
+(`su - you`), by who ran the process that launched the prompt. A prompt it can't place is not watched: for example
+one left running after its shell exited, on a system that records no login uid. Another
+account's `sudo` on a shared machine is ignored, and its command line is never
+read.
+
 The notification names the waiting command, with secret-shaped values
 (`-pSECRET`, `--password=…`, `TOKEN=…`) masked and the text capped at 60
 characters, since notifications persist in history. The pid identifies the

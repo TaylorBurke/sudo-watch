@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "taylorburke.sudo-watch",
   "name": "Sudo Watch",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": "Taylor Burke",
   "description": "Alerts you with a notification and sound when a sudo or pkexec prompt has been waiting unanswered, with a bar widget to adjust its settings.",
   "license": "MIT",

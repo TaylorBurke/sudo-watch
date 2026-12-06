@@ -34,7 +34,130 @@ SH
 	FAKE_NOW=1000
 	now() { echo "$FAKE_NOW"; }
 
+	# A scratch /proc: pid 4242 (the one the pgrep stubs report) was started
+	# from this user's login, so poll_once treats it as ours.
+	PROC_DIR="$BATS_TEST_TMPDIR/proc"
+	MY_UID=1000
+	fake_proc 4242 1000
+
 	load_config
+}
+
+# fake_proc <pid> <loginuid> [ppid [parent-real-uid [euid]]]: one process in
+# the scratch /proc, running as root (as a waiting sudo does) unless euid is
+# given. Pass loginuid "-" for a kernel that records none.
+fake_proc() {
+	local pid="$1" luid="$2" ppid="${3:-1}" puid="${4:-0}" euid="${5:-0}"
+	mkdir -p "$PROC_DIR/$pid" "$PROC_DIR/$ppid"
+	[[ "$luid" == "-" ]] || echo "$luid" >"$PROC_DIR/$pid/loginuid"
+	# comm with spaces and a ")" in it, as a process can set for itself.
+	echo "$pid (su) do) S $ppid $pid $pid 0 -1 4194560" >"$PROC_DIR/$pid/stat"
+	printf 'Name:\tx\nUid:\t0\t%s\t0\t0\n' "$euid" >"$PROC_DIR/$pid/status"
+	# The parent: real uid as given, effective uid root (a setuid launcher).
+	printf 'Name:\tx\nUid:\t%s\t0\t0\t0\n' "$puid" >"$PROC_DIR/$ppid/status"
+}
+
+# The watcher's own login uid, as /proc/self/loginuid.
+my_login() {
+	mkdir -p "$PROC_DIR/self"
+	echo "$1" >"$PROC_DIR/self/loginuid"
+}
+
+# --- is_mine ----------------------------------------------------------------
+
+@test "is_mine: true for a process from this user's login, even running as root" {
+	fake_proc 500 1000 77 0
+	is_mine 500
+}
+
+@test "is_mine: false for a process from another user's login" {
+	# Launched by one of our own processes, but the login is someone else's.
+	fake_proc 500 1001 77 1000
+	run is_mine 500
+	[ "$status" -ne 0 ]
+}
+
+@test "is_mine: goes by the watcher's own login when that differs from its uid" {
+	# Logged in as root, then `su - user`: everything in the session has login uid 0.
+	my_login 0
+	fake_proc 500 0 77 1000
+	is_mine 500
+	# Root's own sudo carries the same login uid, but we didn't launch it.
+	fake_proc 501 0 78 0
+	run is_mine 501
+	[ "$status" -ne 0 ]
+	# A third account's login is never ours.
+	fake_proc 502 1001 79 1000
+	run is_mine 502
+	[ "$status" -ne 0 ]
+}
+
+@test "is_mine: false for a process running as some other account, whatever its login uid says" {
+	# An unset login uid can be written once by the process itself.
+	fake_proc 500 1000 77 1000 1001
+	run is_mine 500
+	[ "$status" -ne 0 ]
+	fake_proc 501 1000 78 1000 1000
+	is_mine 501
+}
+
+@test "is_mine: with no login uid recorded, goes by who launched it" {
+	fake_proc 500 4294967295 77 1000
+	is_mine 500
+	fake_proc 501 4294967295 78 1001
+	run is_mine 501
+	[ "$status" -ne 0 ]
+	fake_proc 502 - 79 1000
+	is_mine 502
+	fake_proc 503 - 80 0
+	run is_mine 503
+	[ "$status" -ne 0 ]
+}
+
+@test "is_mine: false when the process can't be read at all" {
+	run is_mine 999
+	[ "$status" -ne 0 ]
+	mkdir -p "$PROC_DIR/600"
+	echo "garbage" >"$PROC_DIR/600/stat"
+	run is_mine 600
+	[ "$status" -ne 0 ]
+	printf 'Uid:\t0\t0\t0\t0\n' >"$PROC_DIR/600/status"
+	echo "not-a-number" >"$PROC_DIR/600/loginuid"
+	run is_mine 600
+	[ "$status" -ne 0 ]
+}
+
+@test "poll_once: another user's waiting sudo is never tracked or shown" {
+	stub pgrep <<'SH'
+#!/usr/bin/env bash
+[[ "$1" == "-x" ]] && { echo 4242; echo 5555; exit 0; }
+[[ "$1" == "-P" ]] && exit 1
+SH
+	fake_proc 5555 1001
+	local notify_log="$BATS_TEST_TMPDIR/notify.log" ps_log="$BATS_TEST_TMPDIR/ps.log"
+	stub notify-send <<SH
+#!/usr/bin/env bash
+echo "\$*" >> "$notify_log"
+SH
+	stub ps <<SH
+#!/usr/bin/env bash
+echo "\$*" >> "$ps_log"
+[[ "\$*" == *5555* ]] && echo "sudo other-users-command" || echo "sudo apt upgrade"
+SH
+
+	poll_once
+	FAKE_NOW=1021
+	poll_once
+
+	[ -n "${first_seen[4242]:-}" ]
+	[ -z "${first_seen[5555]:-}" ]
+	[ "$(wc -l <"$notify_log")" -eq 1 ]
+	[[ "$(cat "$notify_log")" == *"pid 4242"* ]]
+	# Its command line is never even read.
+	run grep -q 5555 "$ps_log"
+	[ "$status" -ne 0 ]
+	run grep -q other-users "$notify_log"
+	[ "$status" -ne 0 ]
 }
 
 # --- is_pending ---------------------------------------------------------
